@@ -1,0 +1,44 @@
+*.iml
+
+# Gradle and Android build output
+.gradle/
+**/build/
+/build/
+/.idea/caches
+/.idea/libraries
+/.idea/modules.xml
+/.idea/workspace.xml
+/.idea/navEditor.xml
+/.idea/assetWizardSettings.xml
+.DS_Store
+/captures
+.externalNativeBuild/
+.cxx/
+
+# Local machine configuration
+local.properties
+**/local.properties
+.kotlin/
+.codex-build/
+
+# Signing credentials and service secrets
+*.jks
+*.keystore
+*.p12
+*.pem
+*.key
+google-services.json
+secrets.properties
+*.env
+.env*
+
+# Participant and session exports
+measurement-history*.csv
+measurement-history*.tsv
+**/participant-data/
+**/session-data/
+
+# Python caches and local test captures
+__pycache__/
+*.py[cod]
+backend/device-smoke-events.csv
