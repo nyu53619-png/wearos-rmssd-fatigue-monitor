@@ -11,6 +11,7 @@ object PhoneEventCsvExporter {
         "baseline_ambient_temperature_c", "valid_ibi_sample_count",
         "skin_temperature_c", "ambient_temperature_c", "user_response",
         "response_timestamp", "related_alert_event_id", "samples_json", "prompt_requested",
+        "participant_id", "trigger_source", "is_simulated", "baseline_version_id",
     )
 
     fun toCsv(events: List<JSONObject>): String = buildString {

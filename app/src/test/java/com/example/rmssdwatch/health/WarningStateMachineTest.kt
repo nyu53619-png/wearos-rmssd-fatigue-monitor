@@ -117,6 +117,7 @@ class WarningStateMachineTest {
         assertEquals(WarningLevel.MODERATE, result.transition?.from)
         assertEquals(WarningLevel.SOS_SIMULATION, result.transition?.to)
         assertEquals(WarningReason.EXTREME_COMBINED_DEVIATION, result.transition?.reason)
+        assertEquals(WarningTriggerSource.LIVE_SENSOR, result.transition?.source)
         assertTrue(result.transition?.shouldNotifyUser == true)
     }
 
@@ -249,7 +250,7 @@ class WarningStateMachineTest {
     }
 
     @Test
-    fun extremeTransitionAfterRecoveryAlwaysRequestsCountdown() {
+    fun extremeTransitionAfterRecoveryRequestsCountdown() {
         enterLevelOne()
         repeat(3) { evaluate(rmssd = 50.0) }
         assertEquals(WarningLevel.NORMAL, machine.currentLevel)
@@ -262,15 +263,32 @@ class WarningStateMachineTest {
     }
 
     @Test
-    fun repeatedExtremeTransitionAfterDismissalStillRequestsCountdown() {
-        enterLevelThree()
-        machine.clearSosSimulation(nextTimestamp())
+    fun manualSosHasDemoManualSource() {
+        val transition = machine.activateManualSos(nextTimestamp())
+        assertEquals(WarningLevel.SOS_SIMULATION, transition.to)
+        assertTrue(transition.shouldNotifyUser)
+        assertEquals(WarningTriggerSource.DEMO_MANUAL, transition.source)
+    }
 
+    @Test
+    fun insufficientSignalBreaksExtremePersistenceAndCannotTriggerLevelThree() {
+        enterLevelTwo()
         repeat(2) { evaluate(rmssd = 19.0, heartRate = 99.0) }
-        val extreme = evaluate(rmssd = 19.0, heartRate = 99.0)
+        assertFalse(machine.onInsufficientSignal().accepted)
+        repeat(2) { assertEquals(WarningLevel.MODERATE, evaluate(rmssd = 19.0, heartRate = 99.0).level) }
+        assertEquals(WarningLevel.SOS_SIMULATION, evaluate(rmssd = 19.0, heartRate = 99.0).level)
+    }
 
-        assertEquals(WarningLevel.SOS_SIMULATION, extreme.transition?.to)
-        assertTrue(extreme.transition?.shouldNotifyUser == true)
+    @Test
+    fun liveAndManualCountdownRestorationRemainDistinct() {
+        machine.restoreSosSimulation(WarningTriggerSource.LIVE_SENSOR)
+        assertEquals(WarningLevel.NORMAL, evaluate(rmssd = 50.0).candidateLevel)
+
+        machine.resetSession()
+        machine.restoreSosSimulation(WarningTriggerSource.DEMO_MANUAL)
+        val held = evaluate(rmssd = 50.0)
+        assertEquals(WarningLevel.SOS_SIMULATION, held.level)
+        assertEquals(WarningReason.MANUAL_SOS_SIMULATION, held.reason)
     }
 
     @Test
@@ -306,7 +324,7 @@ class WarningStateMachineTest {
 
     @Test
     fun deescalationCanProceedFromLevelThreeToTwoToOneToNormal() {
-        enterLevelThree()
+        enterLevelTwo()
 
         repeat(3) { evaluate(rmssd = 29.0) }
         assertEquals(WarningLevel.MODERATE, machine.currentLevel)
@@ -384,9 +402,8 @@ class WarningStateMachineTest {
 
     private fun enterLevelThree(): WarningEvaluation {
         enterLevelTwo()
-        evaluate(rmssd = 19.0, heartRate = 99.0)
-        evaluate(rmssd = 19.0, heartRate = 99.0)
-        return evaluate(rmssd = 19.0, heartRate = 99.0)
+        machine.activateManualSos(nextTimestamp())
+        return evaluate(rmssd = 50.0)
     }
 
     private fun evaluate(

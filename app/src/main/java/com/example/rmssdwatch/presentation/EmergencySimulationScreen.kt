@@ -60,6 +60,16 @@ fun EmergencySimulationScreen(
                 modifier = Modifier.fillMaxWidth(),
             )
         }
+        if (state.warningMessage.isNotBlank()) {
+            item {
+                Text(
+                    state.warningMessage,
+                    color = Color.White,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        }
         if (state.feedbackPrompt) {
             item {
                 Button(onClick = { onResponse("Normal") }, modifier = Modifier.fillMaxWidth()) {

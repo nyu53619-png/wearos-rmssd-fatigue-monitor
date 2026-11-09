@@ -122,6 +122,7 @@ data class StoredBaseline(
     val createdAtMillis: Long,
     val observationCount: Int,
     val participantId: String = ParticipantId.DEFAULT.value,
+    val versionId: String = "legacy",
 ) {
     init {
         require(createdAtMillis > 0L)
@@ -143,8 +144,22 @@ class BaselineStore(context: Context) {
 
     fun load(participantId: String = ParticipantId.DEFAULT.value): BaselineLoadResult {
         ParticipantId(participantId)
-        val encoded = preferences.getString(key(participantId), null) ?: return BaselineLoadResult.Missing
-        return runCatching { decode(encoded, participantId) }
+        val activeVersion = preferences.getString(activeKey(participantId), null)
+        val pointedValue = activeVersion?.let { preferences.getString(versionKey(participantId, it), null) }
+        val compatibilityValue = if (pointedValue == null) preferences.getString(key(participantId), null) else null
+        val encoded = pointedValue ?: compatibilityValue ?: return if (activeVersion == null) {
+            BaselineLoadResult.Missing
+        } else {
+            BaselineLoadResult.Corrupt("Active baseline version is missing")
+        }
+        val embeddedVersion = runCatching { embeddedVersionId(encoded) }.getOrNull()
+        val resolvedVersionId = when {
+            pointedValue != null -> activeVersion!!
+            activeVersion != null && BaselineVersionRules.identityMatches(activeVersion, embeddedVersion) -> activeVersion
+            activeVersion != null -> return BaselineLoadResult.Corrupt("Active baseline pointer does not match stored version")
+            else -> embeddedVersion ?: BaselineVersionRules.LEGACY_VERSION_ID
+        }
+        return runCatching { decode(encoded, participantId, resolvedVersionId) }
             .fold(
                 onSuccess = { it },
                 onFailure = { BaselineLoadResult.Corrupt(it.message ?: "Invalid baseline data") },
@@ -152,17 +167,54 @@ class BaselineStore(context: Context) {
     }
 
     /** Uses commit because losing an explicitly completed calibration is worse than a short write. */
-    fun save(record: StoredBaseline): Boolean =
-        preferences.edit().putString(key(record.participantId), encode(record)).commit()
+    fun save(record: StoredBaseline): Boolean = saveVersion(record) != null
+
+    /** Writes an immutable version first, then atomically publishes its active pointer. */
+    fun saveVersion(record: StoredBaseline): StoredBaseline? {
+        val versioned = BaselineVersionRules.withVersion(record, java.util.UUID.randomUUID().toString())
+        val encoded = encode(versioned)
+        val publisher = BaselineVersionPublisher(
+            read = { preferences.getString(it, null) },
+            write = { key, value ->
+                val editor = preferences.edit()
+                if (value == null) editor.remove(key) else editor.putString(key, value)
+                editor.commit()
+            },
+        )
+        if (!publisher.publish(versioned.participantId, versioned.versionId, encoded)) return null
+        return versioned
+    }
+
+    fun loadActive(participantId: String): StoredBaseline? =
+        (load(participantId) as? BaselineLoadResult.Loaded)?.record
+
+    fun loadVersion(participantId: String, versionId: String): StoredBaseline? = runCatching {
+        ParticipantId(participantId)
+        val encoded = preferences.getString(versionKey(participantId, versionId), null) ?: return null
+        (decode(encoded, participantId, versionId) as? BaselineLoadResult.Loaded)?.record
+    }.getOrNull()
 
     fun clear(participantId: String): Boolean {
         ParticipantId(participantId)
-        return preferences.edit().remove(key(participantId)).commit()
+        val activeVersion = preferences.getString(activeKey(participantId), null)
+        val pointedValue = activeVersion?.let { preferences.getString(versionKey(participantId, it), null) }
+        val compatibilityValue = preferences.getString(key(participantId), null)
+        if ((activeVersion == null || pointedValue == null) && compatibilityValue != null) {
+            val archiveId = activeVersion ?: BaselineVersionRules.LEGACY_VERSION_ID
+            val archiveKey = versionKey(participantId, archiveId)
+            val archivedValue = preferences.getString(archiveKey, null)
+            if (archivedValue != null && archivedValue != compatibilityValue) return false
+            if (archivedValue == null &&
+                !preferences.edit().putString(archiveKey, compatibilityValue).commit()) return false
+        }
+        // Clear only the active selection and compatibility mirror; immutable history stays intact.
+        return preferences.edit().remove(activeKey(participantId)).remove(key(participantId)).commit()
     }
 
     private fun encode(record: StoredBaseline): String = JSONObject()
         .put(KEY_SCHEMA_VERSION, SCHEMA_VERSION)
         .put(KEY_PARTICIPANT_ID, record.participantId)
+        .put(KEY_VERSION_ID, record.versionId)
         .put(KEY_CREATED_AT, record.createdAtMillis)
         .put(KEY_OBSERVATION_COUNT, record.observationCount)
         .put(KEY_RMSSD, record.baseline.rmssdMs)
@@ -171,12 +223,16 @@ class BaselineStore(context: Context) {
         .putNullableDouble(KEY_AMBIENT_TEMPERATURE, record.baseline.ambientTemperatureC)
         .toString()
 
-    private fun decode(encoded: String, participantId: String): BaselineLoadResult {
+    private fun decode(encoded: String, participantId: String, versionId: String): BaselineLoadResult {
         val json = JSONObject(encoded)
         val version = json.getInt(KEY_SCHEMA_VERSION)
         if (version < SCHEMA_VERSION) return BaselineLoadResult.Outdated(json.optInt(KEY_OBSERVATION_COUNT, 0))
         require(version == SCHEMA_VERSION) { "Unsupported baseline schema" }
         require(json.getString(KEY_PARTICIPANT_ID) == participantId) { "Participant baseline key mismatch" }
+        val embeddedVersion = embeddedVersionId(json)
+        require(BaselineVersionRules.identityMatches(versionId, embeddedVersion)) {
+            "Baseline version key does not match embedded version ID"
+        }
         return BaselineLoadResult.Loaded(StoredBaseline(
             participantId = participantId,
             baseline = WarningBaseline(
@@ -187,8 +243,14 @@ class BaselineStore(context: Context) {
             ),
             createdAtMillis = json.getLong(KEY_CREATED_AT),
             observationCount = json.getInt(KEY_OBSERVATION_COUNT),
+            versionId = embeddedVersion ?: versionId,
         ))
     }
+
+    private fun embeddedVersionId(encoded: String): String? = embeddedVersionId(JSONObject(encoded))
+
+    private fun embeddedVersionId(json: JSONObject): String? =
+        if (!json.has(KEY_VERSION_ID) || json.isNull(KEY_VERSION_ID)) null else json.getString(KEY_VERSION_ID)
 
     private fun JSONObject.putNullableDouble(key: String, value: Double?): JSONObject =
         put(key, value ?: JSONObject.NULL)
@@ -208,7 +270,10 @@ class BaselineStore(context: Context) {
         private const val KEY_HEART_RATE = "heart_rate_bpm"
         private const val KEY_SKIN_TEMPERATURE = "skin_temperature_c"
         private const val KEY_AMBIENT_TEMPERATURE = "ambient_temperature_c"
+        private const val KEY_VERSION_ID = "version_id"
         private fun key(participantId: String) = "baseline:$participantId"
+        private fun activeKey(participantId: String) = "baseline_active:$participantId"
+        private fun versionKey(participantId: String, versionId: String) = "baseline_version:$participantId:$versionId"
     }
 }
 

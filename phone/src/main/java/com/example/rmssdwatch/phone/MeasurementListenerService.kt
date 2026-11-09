@@ -14,23 +14,39 @@ import com.google.android.gms.wearable.Wearable
 class MeasurementListenerService : WearableListenerService() {
     private val worker = Executors.newSingleThreadExecutor()
 
+    override fun onCreate() {
+        super.onCreate()
+        worker.execute { PhoneDeletedSessionStore(this).recoverCleanup(this) }
+    }
+
     override fun onDataChanged(dataEvents: DataEventBuffer) {
         dataEvents.forEach { change ->
-            if (change.type != DataEvent.TYPE_CHANGED ||
-                change.dataItem.uri.path != MEASUREMENT_HISTORY_PATH) return@forEach
+            if (change.type != DataEvent.TYPE_CHANGED) return@forEach
+            if (change.dataItem.uri.path?.startsWith(DELETED_SESSION_PREFIX) == true) {
+                val payload = runCatching {
+                    JSONObject((change.dataItem.data ?: error("Deletion marker has no data")).toString(Charsets.UTF_8))
+                }.getOrNull() ?: return@forEach
+                val participant = payload.optString("participant_id")
+                val session = payload.optString("session_id")
+                val parts = change.dataItem.uri.path.orEmpty().removePrefix(DELETED_SESSION_PREFIX).split('/')
+                if (parts.size != 2 || parts[0] != participant || parts[1] != session) return@forEach
+                if (!PhoneDeletedSessionStore(this).mark(participant, session)) return@forEach
+                val measurementsRemoved = PhoneMeasurementStore(this).removeSession(participant, session)
+                val eventsRemoved = PhoneEventStore(this).removeSession(participant, session)
+                if (!measurementsRemoved || !eventsRemoved) {
+                    Log.w(TAG, "Session hidden; physical phone cleanup will retry")
+                }
+                sendBroadcast(Intent(ACTION_MEASUREMENTS_UPDATED).setPackage(packageName))
+                return@forEach
+            }
+            if (change.dataItem.uri.path != MEASUREMENT_HISTORY_PATH) return@forEach
             val measurements = runCatching {
                 val bytes = change.dataItem.data ?: error("Measurement snapshot has no data")
                 val array = JSONArray(bytes.toString(Charsets.UTF_8))
                 require(array.length() <= 500)
                 List(array.length()) { index ->
                     val item = array.getJSONObject(index)
-                    PhoneMeasurement(
-                        timestamp = item.getLong("timestamp"),
-                        heartRateBpm = item.getInt("heartRateBpm"),
-                        rmssdMs = item.getDouble("rmssdMs"),
-                        participantId = item.optString("participantId", "LEGACY"),
-                        sessionId = item.optString("sessionId"),
-                    )
+                    PhoneMeasurementPayloadCodec.decode(item)
                 }
             }.onFailure { Log.w(TAG, "Could not read watch measurement snapshot", it) }
                 .getOrNull() ?: return@forEach
@@ -68,8 +84,8 @@ class MeasurementListenerService : WearableListenerService() {
                     .put("timestamp", payload.getLong("timestamp"))
                     .put("heart_rate_bpm", payload.getDouble("heartRateBpm"))
                     .put("rmssd_ms", payload.getDouble("rmssdMs"))
-                    .put("skin_temperature_c", payload.optNullableDouble("skinTemperatureC"))
-                    .put("ambient_temperature_c", payload.optNullableDouble("ambientTemperatureC"))
+                    .put("skin_temperature_c", payload.optNullableDouble("skinTemperatureC") ?: JSONObject.NULL)
+                    .put("ambient_temperature_c", payload.optNullableDouble("ambientTemperatureC") ?: JSONObject.NULL)
             }.onFailure { Log.w(TAG, "Transient sample is missing required values", it) }.getOrNull() ?: return
             worker.execute {
                 runCatching { LocalBackend.post(this, "/api/measurements", backendSample) }
@@ -103,13 +119,7 @@ class MeasurementListenerService : WearableListenerService() {
 
         val measurement = runCatching {
             val payload = JSONObject(messageEvent.data.toString(Charsets.UTF_8))
-            PhoneMeasurement(
-                timestamp = payload.getLong("timestamp"),
-                heartRateBpm = payload.getInt("heartRateBpm"),
-                rmssdMs = payload.getDouble("rmssdMs"),
-                participantId = payload.optString("participantId", "LEGACY"),
-                sessionId = payload.optString("sessionId"),
-            )
+            PhoneMeasurementPayloadCodec.decode(payload)
         }.onFailure { error ->
             Log.e(TAG, "Could not parse measurement message", error)
         }.getOrNull() ?: return
@@ -136,6 +146,7 @@ class MeasurementListenerService : WearableListenerService() {
     companion object {
         const val MESSAGE_PATH = "/measurements"
         const val MEASUREMENT_HISTORY_PATH = "/measurement_history"
+        const val DELETED_SESSION_PREFIX = "/deleted_session/"
         const val EVENT_PATH = "/events"
         private const val EVENT_ACK_PATH = "/events/ack"
         const val TELEMETRY_PATH = "/telemetry"
@@ -147,5 +158,5 @@ class MeasurementListenerService : WearableListenerService() {
     }
 }
 
-private fun JSONObject.optNullableDouble(key: String): Any =
-    if (has(key) && !isNull(key)) optDouble(key) else JSONObject.NULL
+private fun JSONObject.optNullableDouble(key: String): Double? =
+    if (has(key) && !isNull(key)) optDouble(key).takeIf { it.isFinite() } else null

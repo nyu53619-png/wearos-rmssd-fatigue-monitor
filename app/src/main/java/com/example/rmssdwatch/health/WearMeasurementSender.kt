@@ -21,7 +21,15 @@ object WearMeasurementSender {
                 .put("heartRateBpm", measurement.heartRate)
                 .put("rmssdMs", measurement.rmssd)
                 .put("participantId", measurement.participantId)
-                .put("sessionId", measurement.sessionId))
+                .put("sessionId", measurement.sessionId)
+                .put("baselineVersionId", measurement.baselineVersionId ?: JSONObject.NULL)
+                .put("baselineSnapshot", measurement.baselineSnapshot?.let { baseline ->
+                    JSONObject()
+                        .put("rmssdMs", baseline.rmssdMs)
+                        .put("heartRateBpm", baseline.heartRateBpm)
+                        .put("skinTemperatureC", baseline.skinTemperatureC ?: JSONObject.NULL)
+                        .put("ambientTemperatureC", baseline.ambientTemperatureC ?: JSONObject.NULL)
+                } ?: JSONObject.NULL))
         }
         val request = PutDataRequest.create(HISTORY_PATH)
             .setData(payload.toString().toByteArray(Charsets.UTF_8))

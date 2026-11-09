@@ -7,6 +7,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Binder
@@ -15,6 +16,7 @@ import android.os.IBinder
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.util.Log
 import android.os.VibrationEffect
 import android.os.Vibrator
 import com.example.rmssdwatch.health.AlertFeedbackStore
@@ -22,11 +24,20 @@ import com.example.rmssdwatch.health.BaselineCalibrator
 import com.example.rmssdwatch.health.BaselineLoadResult
 import com.example.rmssdwatch.health.BaselineObservation
 import com.example.rmssdwatch.health.BaselineStore
+import com.example.rmssdwatch.health.BaselineVersionRules
+import com.example.rmssdwatch.health.BaselineRecalibrationRules
+import com.example.rmssdwatch.health.SosSimulationRules
 import com.example.rmssdwatch.health.BaselineWarmup
 import com.example.rmssdwatch.health.Measurement
 import com.example.rmssdwatch.health.MeasurementStore
 import com.example.rmssdwatch.health.ParticipantId
+import com.example.rmssdwatch.health.ParticipantRegistry
+import com.example.rmssdwatch.health.ParticipantRegistryRules
+import com.example.rmssdwatch.health.ResearchDemoSession
+import com.example.rmssdwatch.health.WarningHapticPattern
+import com.example.rmssdwatch.health.DeletedSessionStore
 import com.example.rmssdwatch.health.SessionStore
+import com.example.rmssdwatch.health.SessionDeletionSender
 import com.example.rmssdwatch.health.SessionSummary
 import com.example.rmssdwatch.health.SamsungSensorController
 import com.example.rmssdwatch.health.SensorReading
@@ -36,6 +47,7 @@ import com.example.rmssdwatch.health.WarningLevel
 import com.example.rmssdwatch.health.WarningSample
 import com.example.rmssdwatch.health.WarningStateMachine
 import com.example.rmssdwatch.health.WarningTransition
+import com.example.rmssdwatch.health.WarningTriggerSource
 import com.example.rmssdwatch.health.WearMeasurementSender
 import com.example.rmssdwatch.sync.WearSyncClient
 import org.json.JSONArray
@@ -60,9 +72,33 @@ class RecordingService : Service() {
     private val observers = mutableSetOf<(HealthUiState) -> Unit>()
     private var uiState = HealthUiState()
         set(value) {
+            if (value.calibrationCount != field.calibrationCount) {
+                Log.i("RmssdCalibrationDiag", "uiProgress=${value.calibrationCount}/${value.calibrationTarget} observers=${observers.size}")
+            }
             field = value
             observers.toList().forEach { it(value) }
         }
+
+    private var diagnosticReadings = 0
+    private var diagnosticNoRmssd = 0
+    private var diagnosticNonpositiveRmssd = 0
+    private var diagnosticNoHr = 0
+    private var diagnosticUnderTenIbi = 0
+    private var diagnosticWarmup = 0
+    private var diagnosticInterval = 0
+    private var diagnosticAccepted = 0
+    private var lastCalibrationDiagnosticAt = 0L
+
+    private fun logCalibrationDiagnostics(now: Long, reason: String, validIbi: Int) {
+        if (lastCalibrationDiagnosticAt != 0L && now - lastCalibrationDiagnosticAt < 10_000L) return
+        lastCalibrationDiagnosticAt = now
+        Log.i("RmssdCalibrationDiag", "readings=$diagnosticReadings noRmssd=$diagnosticNoRmssd " +
+            "nonpositiveRmssd=$diagnosticNonpositiveRmssd noHr=$diagnosticNoHr " +
+            "underTenIbi=$diagnosticUnderTenIbi warmup=$diagnosticWarmup " +
+            "interval=$diagnosticInterval accepted=$diagnosticAccepted " +
+            "windowValid=$validIbi/10 progress=${uiState.calibrationCount}/${uiState.calibrationTarget} " +
+            "lastGate=$reason observers=${observers.size}")
+    }
 
     fun observe(observer: (HealthUiState) -> Unit) {
         observers += observer
@@ -75,21 +111,55 @@ class RecordingService : Service() {
 
     fun currentState(): HealthUiState = uiState
 
+    /** Runs synthetic warning windows without starting or changing sensor recording. */
+    fun startResearchDemo(level: Int): Boolean {
+        if (!isDebugBuild()) return false
+        if (uiState.isCalibrating || uiState.isRecording || uiState.feedbackPrompt ||
+            uiState.warningLevel != 0 || persistedSosActive) return false
+        researchDemoSession.cleanup()
+        val alert = researchDemoSession.run(level, System.currentTimeMillis()) ?: return false
+        researchDemoActive = true
+        uiState = uiState.copy(
+            isResearchDemo = true,
+            warningLevel = alert.level,
+            warningMessage = "DEMO — SIMULATED DATA",
+            rmssd = alert.rmssdMs,
+            heartRate = null,
+            validIbiSampleCount = 10,
+            error = null,
+        )
+        startFeedbackPrompt(
+            level = alert.level,
+            eventId = "research-demo-${UUID.randomUUID()}",
+            rmssd = alert.rmssdMs,
+            skinTemperature = null,
+            deviationPercent = alert.deviationPercent,
+            timestamp = alert.timestampMillis,
+        )
+        return true
+    }
+
     fun selectParticipant(id: String): Boolean {
-        if (uiState.isRecording || uiState.feedbackPrompt || uiState.warningLevel == 3) return false
+        if (!ParticipantRegistryRules.canSwitch(uiState.isRecording, uiState.feedbackPrompt, uiState.warningLevel == 3)) return false
         val validId = if (id == "LEGACY") id else
             runCatching { ParticipantId(id).value }.getOrNull() ?: return false
+        if (validId != "LEGACY" && validId !in (participantRegistry.ids() ?: emptyList())) return false
         val saved = getSharedPreferences("participant_selection", MODE_PRIVATE)
             .edit().putString("active_id", validId).commit()
         if (!saved) return false
         participantId = validId
+        if (validId != "LEGACY") cleanupDeletedSessions(validId)
         baseline = null
+        activeBaselineRecord = null
+        sessionBaseline = null
         warningMachine.resetSession()
+        warningTriggerSource = WarningTriggerSource.LIVE_SENSOR
         val baselineStatus = if (validId == "LEGACY") {
             "Unassigned legacy history is read-only. Select P01–P05 to record."
         } else when (val loaded = baselineStore.load(validId)) {
             is BaselineLoadResult.Loaded -> {
                 baseline = loaded.record.baseline
+                activeBaselineRecord = loaded.record
                 "Saved baseline: ${loaded.record.observationCount} samples"
             }
             is BaselineLoadResult.Outdated -> "Previous ${loaded.observationCount}-sample baseline needs recalibration"
@@ -99,8 +169,12 @@ class RecordingService : Service() {
         val history = measurementStore.load(validId)
         uiState = uiState.copy(
             participantId = validId,
+            isParticipantConfirmed = false,
             baselineStatus = baselineStatus,
+            hasValidBaseline = baseline != null,
+            baselineVersionId = activeBaselineRecord?.versionId?.takeUnless { it == "legacy" },
             history = history.orEmpty(),
+            sessions = if (validId == "LEGACY") emptyList() else sessionStore.load(validId).orEmpty(),
             sessionResult = null,
             error = if (history == null) "Participant history could not be read; existing data was preserved" else null,
         )
@@ -110,11 +184,76 @@ class RecordingService : Service() {
 
     fun clearSessionResult() { uiState = uiState.copy(sessionResult = null) }
 
+    fun requireParticipantConfirmation() {
+        if (!uiState.isRecording && !uiState.feedbackPrompt && uiState.warningLevel != 3)
+            uiState = uiState.copy(isParticipantConfirmed = false)
+    }
+
+    fun confirmParticipant(): Boolean {
+        if (!ParticipantRegistryRules.canRecord(participantId, true, participantRegistry.ids() ?: emptyList())) return false
+        uiState = uiState.copy(isParticipantConfirmed = true, error = null)
+        return true
+    }
+
+    fun addParticipant(raw: String): Boolean {
+        if (uiState.isRecording || uiState.feedbackPrompt || uiState.warningLevel == 3) return false
+        val id = participantRegistry.add(raw)
+        if (id == null) {
+            uiState = uiState.copy(error = "Invalid, duplicate, or retired ID (1-10 letters, digits, _)")
+            return false
+        }
+        uiState = uiState.copy(participantIds = participantRegistry.ids().orEmpty(), error = null)
+        return selectParticipant(id)
+    }
+
+    fun retireParticipant(id: String): Boolean {
+        if (uiState.isRecording || uiState.feedbackPrompt || uiState.warningLevel == 3) return false
+        if (!participantRegistry.retire(id)) {
+            uiState = uiState.copy(error = "Keep at least one participant; data was preserved")
+            return false
+        }
+        uiState = uiState.copy(participantIds = participantRegistry.ids().orEmpty())
+        if (participantId == id) selectParticipant(uiState.participantIds.first())
+        return true
+    }
+
+    fun deleteSession(id: String): Boolean {
+        if (uiState.isRecording || uiState.feedbackPrompt || uiState.warningLevel == 3 || !uiState.isParticipantConfirmed) return false
+        if (uiState.sessions.none { it.sessionId == id && it.participantId == participantId }) return false
+        if (!deletedSessions.mark(participantId, id)) return false
+        SessionDeletionSender.send(this, participantId, id)
+        val cleaned = cleanupDeletedSession(participantId, id)
+        uiState = uiState.copy(
+            history = measurementStore.load(participantId).orEmpty(),
+            sessions = sessionStore.load(participantId).orEmpty(),
+            sessionResult = uiState.sessionResult?.takeUnless { it.sessionId == id },
+            error = if (!cleaned) "Session hidden; cleanup will retry on next app start" else null,
+        )
+        return cleaned
+    }
+
+    private fun cleanupDeletedSessions(id: String) {
+        deletedSessions.ids(id)?.forEach { cleanupDeletedSession(id, it) }
+    }
+
+    private fun cleanupDeletedSession(id: String, session: String): Boolean {
+        val measurements = measurementStore.removeSession(id, session) != null
+        val feedback = feedbackStore.removeSession(id, session)
+        val summary = sessionStore.removeSession(id, session)
+        val pendingEvents = com.example.rmssdwatch.sync.EventOutbox(this).removeSession(id, session)
+        return measurements && feedback && summary && pendingEvents
+    }
+
     private lateinit var measurementStore: MeasurementStore
     private lateinit var sessionStore: SessionStore
     private lateinit var baselineStore: BaselineStore
+    private lateinit var participantRegistry: ParticipantRegistry
+    private lateinit var deletedSessions: DeletedSessionStore
     private var participantId = ParticipantId.DEFAULT.value
     private var baseline: WarningBaseline? = null
+    private var activeBaselineRecord: StoredBaseline? = null
+    private var sessionBaseline: StoredBaseline? = null
+    private var warningTriggerSource = WarningTriggerSource.LIVE_SENSOR
     private var calibrator: BaselineCalibrator? = null
     private val baselineWarmup = BaselineWarmup()
     private var lastStableMeasurement: Measurement? = null
@@ -125,6 +264,7 @@ class RecordingService : Service() {
     private lateinit var syncClient: WearSyncClient
     private var sessionId = UUID.randomUUID().toString()
     private var sessionStartedAtMillis = 0L
+    private var pausedAtMillis = 0L
     private var heartRateTotal = 0L
     private var rmssdTotal = 0.0
     private var validSessionReadings = 0
@@ -143,6 +283,8 @@ class RecordingService : Service() {
     private var feedbackTimerEventId: String? = null
     private var feedbackTimerLevel = 0
     private var feedbackEventId = ""
+    private val researchDemoSession = ResearchDemoSession(::vibrateForLevel)
+    private var researchDemoActive = false
     private var latestBaselineDeviation: Double? = null
     private var persistedSosActive = false
     // Keep a separate simulation record per participant; leave the old global record untouched.
@@ -171,6 +313,9 @@ class RecordingService : Service() {
                     finishSosFallback(eventId, expiredAt)
                     uiState = uiState.copy(sosFallbackTriggered = true)
                     showAlertNotification(3, fallbackTriggered = true)
+                } else if (researchDemoActive) {
+                    researchDemoSession.recordTimeout(expiredAt)
+                    finishResearchDemo()
                 } else {
                     saveAndForwardFeedback(level, eventId, "timeout", expiredAt)
                     clearAlertNotification()
@@ -180,7 +325,7 @@ class RecordingService : Service() {
         }
     }
     private fun onSensorReading(reading: SensorReading) {
-        if (!uiState.isRecording) return
+        if (!uiState.isRecording || uiState.isPaused) return
         lastReading = reading
         uiState = uiState.copy(
             heartRate = reading.heartRateBpm,
@@ -210,27 +355,48 @@ class RecordingService : Service() {
 
         val calibration = calibrator
         if (calibration != null) {
-            val rmssd = reading.rmssdMs ?: return
-            if (rmssd <= 0.0) {
-                uiState = uiState.copy(baselineStatus = "Calibration waiting for RMSSD above 0 ms")
+            diagnosticReadings++
+            val rmssd = reading.rmssdMs ?: run {
+                diagnosticNoRmssd++
+                logCalibrationDiagnostics(now, "no_rmssd", reading.validIbiSampleCount)
                 return
             }
-            val heartRate = reading.heartRateBpm ?: return
-            if (reading.validIbiSampleCount < 10) return
+            if (rmssd <= 0.0) {
+                diagnosticNonpositiveRmssd++
+                uiState = uiState.copy(baselineStatus = "Calibration waiting for RMSSD above 0 ms")
+                logCalibrationDiagnostics(now, "nonpositive_rmssd", reading.validIbiSampleCount)
+                return
+            }
+            val heartRate = reading.heartRateBpm ?: run {
+                diagnosticNoHr++
+                logCalibrationDiagnostics(now, "no_hr", reading.validIbiSampleCount)
+                return
+            }
+            if (reading.validIbiSampleCount < 10) {
+                diagnosticUnderTenIbi++
+                logCalibrationDiagnostics(now, "under_ten_ibi", reading.validIbiSampleCount)
+                return
+            }
             val warmup = baselineWarmup.observeUsable(now)
             if (warmup.restartedAfterGap) {
                 calibration.reset()
                 lastCalibrationAtElapsed = 0L
             }
             if (!warmup.ready) {
+                diagnosticWarmup++
                 uiState = uiState.copy(
                     baselineStatus = "Settling RMSSD: ${warmup.secondsRemaining}s; " +
                         "${calibration.collectedObservations}/${calibration.requiredObservations} samples",
                 )
+                logCalibrationDiagnostics(now, "warmup", reading.validIbiSampleCount)
                 return
             }
             if (lastCalibrationAtElapsed > 0L &&
-                now - lastCalibrationAtElapsed < CALIBRATION_INTERVAL_MILLIS) return
+                now - lastCalibrationAtElapsed < CALIBRATION_INTERVAL_MILLIS) {
+                diagnosticInterval++
+                logCalibrationDiagnostics(now, "interval", reading.validIbiSampleCount)
+                return
+            }
             lastCalibrationAtElapsed = now
             val progress = calibration.add(BaselineObservation(
                 rmssdMs = rmssd,
@@ -238,26 +404,33 @@ class RecordingService : Service() {
                 skinTemperatureC = reading.skinTemperatureC,
                 ambientTemperatureC = reading.ambientTemperatureC,
             ))
+            diagnosticAccepted++
             uiState = uiState.copy(
                 isCalibrating = true,
                 calibrationCount = progress.collected,
                 calibrationTarget = progress.required,
                 baselineStatus = "Calibrating: ${progress.collected}/${progress.required} accepted readings",
             )
+            logCalibrationDiagnostics(now, "accepted", reading.validIbiSampleCount)
             progress.completedBaseline?.let { completed ->
-                val saved = baselineStore.save(StoredBaseline(
+                val saved = baselineStore.saveVersion(StoredBaseline(
                     baseline = completed,
                     createdAtMillis = reading.timestampMillis,
                     observationCount = progress.collected,
                     participantId = participantId,
                 ))
-                if (saved) {
+                if (BaselineRecalibrationRules.shouldActivateNewBaseline(
+                        progress.collected, progress.required, saved != null) && saved != null) {
                     baseline = completed
+                    activeBaselineRecord = saved
+                    sessionBaseline = saved
                     calibrator = null
                     warningMachine.resetSession()
                     uiState = uiState.copy(
                         isCalibrating = false,
                         calibrationCount = progress.collected,
+                        hasValidBaseline = true,
+                        baselineVersionId = saved.versionId,
                         baselineStatus = "New baseline saved (${progress.collected} samples)",
                         signalStatus = "Baseline saved; live recording started",
                     )
@@ -302,12 +475,13 @@ class RecordingService : Service() {
         ), currentBaseline)
         latestBaselineDeviation = evaluation.metrics?.rmssdDropPercent
         evaluation.transition?.let { transition ->
+            warningTriggerSource = transition.source
             val eventId = UUID.randomUUID().toString()
             recordTransition(transition, eventId)
             uiState = uiState.copy(
                 warningLevel = transition.to.value,
                 warningMessage = if (transition.to == WarningLevel.NORMAL) "" else
-                    "Demo ${transition.to.name.lowercase()} deviation; this is not a diagnosis.",
+                    "Research prototype alert; not a medical device.",
             )
             if (transition.shouldNotifyUser) {
                 vibrateForLevel(transition.to.value)
@@ -321,7 +495,7 @@ class RecordingService : Service() {
                 )
                 if (transition.to == WarningLevel.SOS_SIMULATION) {
                     persistedSosActive = true
-                    saveSosSimulationState("countdown")
+                    saveSosSimulationState("countdown", source = WarningTriggerSource.LIVE_SENSOR)
                 }
             }
         }
@@ -335,18 +509,27 @@ class RecordingService : Service() {
         feedbackStore = AlertFeedbackStore(this)
         syncClient = WearSyncClient(this)
         baselineStore = BaselineStore(this)
+        participantRegistry = ParticipantRegistry(this)
+        deletedSessions = DeletedSessionStore(this)
         participantId = getSharedPreferences("participant_selection", MODE_PRIVATE)
             .getString("active_id", ParticipantId.DEFAULT.value)
             ?.let { if (it == "LEGACY") it else runCatching { ParticipantId(it).value }.getOrDefault(ParticipantId.DEFAULT.value) }
             ?: ParticipantId.DEFAULT.value
-        uiState = uiState.copy(participantId = participantId)
+        val activeIds = participantRegistry.ids().orEmpty()
+        if (participantId != "LEGACY" && participantId !in activeIds) participantId = activeIds.firstOrNull() ?: "LEGACY"
+        activeIds.forEach(::cleanupDeletedSessions)
+        uiState = uiState.copy(participantId = participantId, participantIds = activeIds,
+            researchDemoAvailable = isDebugBuild(),
+            sessions = if (participantId == "LEGACY") emptyList() else sessionStore.load(participantId).orEmpty())
         if (participantId == "LEGACY") {
             uiState = uiState.copy(baselineStatus = "Unassigned legacy history is read-only. Select P01–P05 to record.")
         }
         when (val loaded = if (participantId == "LEGACY") BaselineLoadResult.Missing else baselineStore.load(participantId)) {
             is BaselineLoadResult.Loaded -> {
                 baseline = loaded.record.baseline
+                activeBaselineRecord = loaded.record
                 uiState = uiState.copy(baselineStatus = "Saved baseline: ${loaded.record.observationCount} samples")
+                uiState = uiState.copy(hasValidBaseline = true, baselineVersionId = loaded.record.versionId.takeUnless { it == "legacy" })
             }
             is BaselineLoadResult.Outdated -> uiState = uiState.copy(
                 baselineStatus = "Previous ${loaded.observationCount}-sample baseline needs recalibration",
@@ -452,6 +635,19 @@ class RecordingService : Service() {
         endForegroundIfIdle()
     }
 
+    /** Pauses evaluation and aggregation while keeping the sensor connection and session alive. */
+    fun togglePause() {
+        if (!uiState.isRecording || calibrator != null || uiState.feedbackPrompt || uiState.warningLevel == 3) return
+        val pausing = !uiState.isPaused
+        if (pausing) {
+            pausedAtMillis = System.currentTimeMillis()
+        } else if (pausedAtMillis > 0L) {
+            sessionStartedAtMillis += (System.currentTimeMillis() - pausedAtMillis).coerceAtLeast(0L)
+            pausedAtMillis = 0L
+        }
+        uiState = uiState.copy(isPaused = pausing, error = null)
+    }
+
     fun dismissSos() {
         clearSosSimulation()
         endForegroundIfIdle()
@@ -501,6 +697,8 @@ class RecordingService : Service() {
             false
         }
     }
+
+    private fun isDebugBuild(): Boolean = applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0
 
     private fun endForegroundIfIdle() {
         if (foregroundActive && pendingSensorAction == null && !uiState.isRecording &&
@@ -565,7 +763,8 @@ class RecordingService : Service() {
         }
         val notification = Notification.Builder(this, channelId)
             .setSmallIcon(com.example.rmssdwatch.R.mipmap.ic_launcher)
-            .setContentTitle("RMSSD Watch demo alert - Level $level")
+            .setContentTitle(if (level == 3) "Research prototype - Level 3 $warningTriggerSource"
+                else "RMSSD Watch biofeedback - Level $level")
             .setContentText(message)
             .setContentIntent(openApp)
             .setVisibility(Notification.VISIBILITY_PRIVATE)
@@ -583,6 +782,7 @@ class RecordingService : Service() {
     }
 
     private fun sendManualSos() {
+        if (uiState.isRecording || uiState.isCalibrating || uiState.feedbackPrompt || uiState.warningLevel != 0) return
         pendingSensorAction = null
         activateSimulatedSos("User started the manual SOS demonstration.")
         persistedSosActive = true
@@ -597,10 +797,12 @@ class RecordingService : Service() {
         status: String,
         response: String? = null,
         responseTimestampMillis: Long = 0L,
+        source: WarningTriggerSource = warningTriggerSource,
     ): Boolean {
         val reading = lastReading
         val saved = sosPreferences.edit()
             .putString("status", status)
+            .putString("trigger_source", source.name)
             .putString("session_id", sessionId)
             .putString("alert_event_id", feedbackEventId)
             .putString("response", response)
@@ -640,12 +842,16 @@ class RecordingService : Service() {
                 ambientTemperatureC = sosPreferences.getString("reading_ambient_temperature", null)?.toDoubleOrNull(),
             )
         }
-        warningMachine.activateManualSos(System.currentTimeMillis())
+        val source = SosSimulationRules.restoreSource(sosPreferences.getString("trigger_source", null))
+        warningTriggerSource = source
+        warningMachine.restoreSosSimulation(source)
         val countdown = status == "countdown"
         val deadline = sosPreferences.getLong("deadline", 0L)
         uiState = uiState.copy(
             warningLevel = 3,
-            warningMessage = "SOS SIMULATION only - no one is contacted.",
+            warningMessage = if (source == WarningTriggerSource.DEMO_MANUAL)
+                "DEMO_MANUAL — simulated only; no one is contacted."
+            else "LIVE_SENSOR — research prototype simulation only; no one is contacted.",
             feedbackPrompt = countdown,
             feedbackLevel = 3,
             feedbackTimestamp = sosPreferences.getLong("feedback_timestamp", 0L)
@@ -691,6 +897,7 @@ class RecordingService : Service() {
 
     private fun activateSimulatedSos(reason: String) {
         val transition = warningMachine.activateManualSos(System.currentTimeMillis())
+        warningTriggerSource = WarningTriggerSource.DEMO_MANUAL
         val eventId = UUID.randomUUID().toString()
         recordTransition(transition, eventId)
         uiState = uiState.copy(
@@ -713,8 +920,9 @@ class RecordingService : Service() {
         val feedbackSaved = saveAndForwardFeedback(3, alertId, "timeout", expiredAt)
         val fallback = baseEvent(
             if (persistedSosActive) stableSosEventId("fallback") else UUID.randomUUID().toString(),
-            "sos_simulation", expiredAt, 3,
+            SosSimulationRules.FALLBACK_EVENT_TYPE, expiredAt, 3,
         ).put("state_transition", "level_3_countdown_expired")
+            .put("trigger_source", warningTriggerSource.name)
             .put("related_alert_event_id", alertId)
         val fallbackSaved = enqueueEvent(fallback)
         if (persistedSosActive && feedbackSaved && fallbackSaved) {
@@ -780,6 +988,14 @@ class RecordingService : Service() {
 
     private fun respondToFeedback(response: String) {
         val responseAt = System.currentTimeMillis()
+        if (researchDemoActive) {
+            researchDemoSession.recordFeedback(
+                response = if (response == "Not really") "Not well" else response,
+                timestampMillis = responseAt,
+            )
+            finishResearchDemo()
+            return
+        }
         if (persistedSosActive &&
             !saveSosSimulationState("responded", response, responseAt)) return
         val recorded = saveAndForwardFeedback(uiState.feedbackLevel, feedbackEventId, response, responseAt)
@@ -801,6 +1017,28 @@ class RecordingService : Service() {
         feedbackTimerEventId = null
     }
 
+    private fun finishResearchDemo() {
+        cancelFeedbackTimer()
+        researchDemoActive = false
+        researchDemoSession.cleanup()
+        uiState = uiState.copy(
+            isResearchDemo = false,
+            warningLevel = 0,
+            warningMessage = "",
+            feedbackPrompt = false,
+            feedbackLevel = 0,
+            feedbackSecondsRemaining = 0,
+            feedbackRmssd = null,
+            feedbackSkinTemperature = null,
+            feedbackDeviationPercent = null,
+            feedbackTimestamp = null,
+            rmssd = null,
+            heartRate = null,
+            validIbiSampleCount = 0,
+        )
+        clearAlertNotification()
+    }
+
     private fun saveAndForwardFeedback(
         level: Int,
         eventId: String,
@@ -809,9 +1047,12 @@ class RecordingService : Service() {
     ): Boolean {
         val event = JSONObject()
             .put("participant_id", participantId)
+            .put("session_id", sessionId)
             .put("timestamp", uiState.feedbackTimestamp ?: System.currentTimeMillis())
             .put("response_timestamp", responseTimestampMillis)
             .put("warning_level", level)
+            .put("trigger_source", warningTriggerSource.name)
+            .put("is_simulated", warningTriggerSource == WarningTriggerSource.DEMO_MANUAL)
             .put("rmssd_ms", uiState.feedbackRmssd ?: uiState.rmssd ?: JSONObject.NULL)
             .put("skin_temperature_c", uiState.feedbackSkinTemperature ?: uiState.skinTemperatureC ?: JSONObject.NULL)
             .put("ambient_temperature_c", uiState.ambientTemperatureC ?: JSONObject.NULL)
@@ -836,13 +1077,16 @@ class RecordingService : Service() {
         val event = baseEvent(eventId, "transition", transition.timestampMillis, transition.to.value)
             .put("state_transition", "${transition.from.name}->${transition.to.name}")
             .put("warning_reason", transition.reason.name)
+            .put("trigger_source", transition.source.name)
+            .put("is_simulated", transition.source == WarningTriggerSource.DEMO_MANUAL)
             .put("prompt_requested", transition.shouldNotifyUser)
         return enqueueEvent(event)
     }
 
     private fun baseEvent(eventId: String, type: String, timestamp: Long, level: Int): JSONObject {
         val reading = lastReading
-        val currentBaseline = baseline
+        val currentBaseline = sessionBaseline?.baseline ?: baseline
+        val baselineRecord = sessionBaseline ?: activeBaselineRecord
         return JSONObject()
             .put("session_id", sessionId)
             .put("participant_id", participantId)
@@ -850,6 +1094,9 @@ class RecordingService : Service() {
             .put("event_type", type)
             .put("timestamp", timestamp)
             .put("warning_level", level)
+            .put("trigger_source", warningTriggerSource.name)
+            .put("is_simulated", warningTriggerSource == WarningTriggerSource.DEMO_MANUAL || type == "sos_simulation")
+            .put("baseline_version_id", BaselineVersionRules.sessionVersionId(baselineRecord) ?: JSONObject.NULL)
             .put("rmssd_ms", reading?.rmssdMs ?: JSONObject.NULL)
             .put("heart_rate_bpm", reading?.heartRateBpm ?: JSONObject.NULL)
             .put("baseline_rmssd_ms", currentBaseline?.rmssdMs ?: JSONObject.NULL)
@@ -912,16 +1159,20 @@ class RecordingService : Service() {
 
     private fun vibrateForLevel(level: Int) {
         val vibrator = getSystemService(Vibrator::class.java) ?: return
-        val pattern = when (level) {
-            1 -> longArrayOf(0, 120)
-            2 -> longArrayOf(0, 250, 120, 250)
-            else -> longArrayOf(0, 350, 150, 350, 150, 350)
-        }
+        val pattern = WarningHapticPattern.forLevel(level)
         vibrator.vibrate(VibrationEffect.createWaveform(pattern, -1))
     }
 
     private fun setRecording(recording: Boolean) {
         if (recording) {
+            if (!ParticipantRegistryRules.canRecord(participantId, uiState.isParticipantConfirmed, participantRegistry.ids() ?: emptyList())) {
+                uiState = uiState.copy(error = "Confirm a participant before recording")
+                return
+            }
+            if (calibrator == null && baseline == null) {
+                uiState = uiState.copy(error = "Complete baseline calibration before recording")
+                return
+            }
             if (uiState.isRecording) return
             if (uiState.feedbackPrompt && uiState.feedbackLevel != 3) {
                 saveAndForwardFeedback(uiState.feedbackLevel, feedbackEventId, "superseded")
@@ -940,7 +1191,10 @@ class RecordingService : Service() {
                 if (telemetrySamples.isNotEmpty()) return
             }
             warningMachine.resetSession()
+            warningTriggerSource = WarningTriggerSource.LIVE_SENSOR
             sessionId = UUID.randomUUID().toString()
+            sessionBaseline = if (calibrator == null) activeBaselineRecord else null
+            sessionStartedAtMillis = if (calibrator == null) System.currentTimeMillis() else 0L
             lastReading = null
             lastStableMeasurement = null
             lastTelemetrySampleAtElapsed = 0L
@@ -948,7 +1202,7 @@ class RecordingService : Service() {
             lastEvaluationAtElapsed = 0L
             lastCalibrationAtElapsed = 0L
             if (sensors.start()) uiState = uiState.copy(
-                isRecording = true, error = null, heartRate = null, rmssd = null,
+                isRecording = true, isPaused = false, error = null, heartRate = null, rmssd = null,
                 isCalibrating = calibrator != null,
                 calibrationCount = calibrator?.collectedObservations ?: 0,
                 sessionResult = null,
@@ -958,12 +1212,18 @@ class RecordingService : Service() {
                 warningLevel = 0, warningMessage = "",
             )
         } else {
+            val calibrationWasInProgress = calibrator != null
             if (uiState.isRecording) flushTelemetry()
             val measurement = lastStableMeasurement
             if (uiState.isRecording && calibrator == null) {
                 var measurementSaved = true
                 if (measurement != null) {
-                    val taggedMeasurement = measurement.copy(participantId = participantId, sessionId = sessionId)
+                    val taggedMeasurement = measurement.copy(
+                        participantId = participantId,
+                        sessionId = sessionId,
+                        baselineVersionId = BaselineVersionRules.sessionVersionId(sessionBaseline),
+                        baselineSnapshot = sessionBaseline?.baseline ?: baseline,
+                    )
                     val saved = measurementStore.save(taggedMeasurement, participantId)
                     if (saved == null) {
                         measurementSaved = false
@@ -985,20 +1245,40 @@ class RecordingService : Service() {
                     averageHeartRateBpm = if (validSessionReadings > 0) heartRateTotal.toDouble() / validSessionReadings else null,
                     averageRmssdMs = if (validSessionReadings > 0) rmssdTotal / validSessionReadings else null,
                     validReadingCount = validSessionReadings,
+                    baselineVersionId = BaselineVersionRules.sessionVersionId(sessionBaseline),
+                    baselineSnapshot = sessionBaseline?.baseline ?: baseline,
                 )
                 val summarySaved = sessionStore.append(summary)
-                if (measurementSaved && summarySaved) uiState = uiState.copy(sessionResult = summary)
+                if (measurementSaved && summarySaved) uiState = uiState.copy(sessionResult = summary,
+                    sessions = sessionStore.load(participantId).orEmpty())
                 else if (!summarySaved) uiState = uiState.copy(error = "Could not save session summary; existing data was preserved")
             }
             sensors.stop()
             calibrator = null
-            uiState = uiState.copy(isRecording = false, isCalibrating = false)
+            if (pausedAtMillis > 0L) {
+                sessionStartedAtMillis += (System.currentTimeMillis() - pausedAtMillis).coerceAtLeast(0L)
+                pausedAtMillis = 0L
+            }
+            uiState = uiState.copy(
+                isRecording = false,
+                isPaused = false,
+                isCalibrating = false,
+                baselineStatus = if (calibrationWasInProgress) {
+                    if (baseline != null) "Recalibration cancelled; saved baseline retained."
+                    else "Calibration interrupted. Start again while resting."
+                } else uiState.baselineStatus,
+                hasValidBaseline = baseline != null,
+            )
         }
     }
 
     private fun startCalibration() {
-        if (participantId == "LEGACY") {
-            uiState = uiState.copy(error = "Select a participant before recording")
+        if (uiState.isRecording || uiState.isCalibrating || uiState.feedbackPrompt || uiState.warningLevel != 0) {
+            uiState = uiState.copy(error = "Calibration is available only while the watch is idle")
+            return
+        }
+        if (!ParticipantRegistryRules.canRecord(participantId, uiState.isParticipantConfirmed, participantRegistry.ids() ?: emptyList())) {
+            uiState = uiState.copy(error = "Confirm a participant before recording")
             return
         }
         if (uiState.warningLevel == 3) return
@@ -1009,6 +1289,15 @@ class RecordingService : Service() {
             clearAlertNotification()
         }
         calibrator = BaselineCalibrator()
+        diagnosticReadings = 0
+        diagnosticNoRmssd = 0
+        diagnosticNonpositiveRmssd = 0
+        diagnosticNoHr = 0
+        diagnosticUnderTenIbi = 0
+        diagnosticWarmup = 0
+        diagnosticInterval = 0
+        diagnosticAccepted = 0
+        lastCalibrationDiagnosticAt = 0L
         baselineWarmup.reset()
         warningMachine.resetSession()
         lastCalibrationAtElapsed = 0L

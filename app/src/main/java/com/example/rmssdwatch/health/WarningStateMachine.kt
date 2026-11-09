@@ -20,6 +20,8 @@ enum class WarningReason {
     SOS_SIMULATION_DISMISSED,
 }
 
+enum class WarningTriggerSource { LIVE_SENSOR, DEMO_MANUAL }
+
 data class WarningMetrics(
     val rmssdDropPercent: Double,
     val heartRateRisePercent: Double,
@@ -33,6 +35,7 @@ data class WarningTransition(
     val reason: WarningReason,
     /** True only when the UI should start a new vibration/prompt. */
     val shouldNotifyUser: Boolean,
+    val source: WarningTriggerSource = WarningTriggerSource.LIVE_SENSOR,
 )
 
 data class WarningEvaluation(
@@ -63,6 +66,7 @@ class WarningStateMachine(
     private var lastNotificationAtMillis: Long? = null
     private var lastNotifiedLevel: WarningLevel? = null
     private var manualSosActive = false
+    private var activeTriggerSource = WarningTriggerSource.LIVE_SENSOR
 
     fun evaluate(sample: WarningSample, baseline: WarningBaseline): WarningEvaluation {
         require(sample.timestampMillis > 0L)
@@ -129,6 +133,7 @@ class WarningStateMachine(
     fun activateManualSos(timestampMillis: Long): WarningTransition {
         require(timestampMillis > 0L)
         manualSosActive = true
+        activeTriggerSource = WarningTriggerSource.DEMO_MANUAL
         val from = currentLevel
         currentLevel = WarningLevel.SOS_SIMULATION
         resetPendingCandidate()
@@ -140,7 +145,15 @@ class WarningStateMachine(
             timestampMillis = timestampMillis,
             reason = WarningReason.MANUAL_SOS_SIMULATION,
             shouldNotifyUser = true,
+            source = WarningTriggerSource.DEMO_MANUAL,
         )
+    }
+
+    fun restoreSosSimulation(source: WarningTriggerSource) {
+        currentLevel = WarningLevel.SOS_SIMULATION
+        manualSosActive = source == WarningTriggerSource.DEMO_MANUAL
+        activeTriggerSource = source
+        resetPendingCandidate()
     }
 
     fun clearSosSimulation(timestampMillis: Long): WarningTransition {
@@ -155,12 +168,14 @@ class WarningStateMachine(
             timestampMillis = timestampMillis,
             reason = WarningReason.SOS_SIMULATION_DISMISSED,
             shouldNotifyUser = false,
+            source = activeTriggerSource,
         )
     }
 
     fun resetSession() {
         currentLevel = WarningLevel.NORMAL
         manualSosActive = false
+        activeTriggerSource = WarningTriggerSource.LIVE_SENSOR
         lastNotificationAtMillis = null
         lastNotifiedLevel = null
         resetPendingCandidate()
@@ -194,8 +209,7 @@ class WarningStateMachine(
         val extreme =
             (metrics.rmssdDropPercent >= policy.extremeRmssdDropPercent &&
                 metrics.heartRateRisePercent >= policy.extremeHeartRateRisePercent) ||
-                (extremeTemperature &&
-                    metrics.heartRateRisePercent >= policy.elevatedHeartRatePercent)
+                (extremeTemperature && metrics.heartRateRisePercent >= policy.elevatedHeartRatePercent)
         if (extreme) return WarningLevel.SOS_SIMULATION
 
         val severe =
@@ -249,11 +263,12 @@ class WarningStateMachine(
             (target == WarningLevel.SOS_SIMULATION || isEscalationFromActiveAlert ||
                 isHigherThanLastNotification || cooldownRemaining(timestampMillis) == 0L)
         currentLevel = target
+        activeTriggerSource = if (target == WarningLevel.SOS_SIMULATION) WarningTriggerSource.LIVE_SENSOR else activeTriggerSource
         if (notify) {
             lastNotificationAtMillis = timestampMillis
             lastNotifiedLevel = target
         }
-        return WarningTransition(from, target, timestampMillis, reason, notify)
+        return WarningTransition(from, target, timestampMillis, reason, notify, activeTriggerSource)
     }
 
     private fun cooldownRemaining(timestampMillis: Long): Long {

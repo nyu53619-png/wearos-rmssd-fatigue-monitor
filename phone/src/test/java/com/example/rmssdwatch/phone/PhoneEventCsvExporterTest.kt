@@ -2,6 +2,7 @@ package com.example.rmssdwatch.phone
 
 import org.json.JSONArray
 import org.json.JSONObject
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -41,6 +42,51 @@ class PhoneEventCsvExporterTest {
         val output = File("build/test-output/watch-event-handoff.csv")
         output.parentFile.mkdirs()
         output.writeText(csv, Charsets.UTF_8)
+    }
+
+    @Test
+    fun csvPreservesParticipantAndDistinguishesManualDemoFromLiveSensor() {
+        val sessionId = UUID.randomUUID().toString()
+        val manualAlertId = UUID.randomUUID().toString()
+        val liveId = UUID.randomUUID().toString()
+        val legacyId = UUID.randomUUID().toString()
+        val manual = event(sessionId, manualAlertId, "transition", 1_000L, 3, "MODERATE->SOS_SIMULATION")
+            .put("participant_id", "STUDY07")
+            .put("trigger_source", "DEMO_MANUAL")
+            .put("is_simulated", true)
+            .put("warning_reason", "MANUAL_SOS_SIMULATION")
+            .put("prompt_requested", true)
+            .put("baseline_version_id", JSONObject.NULL)
+        val live = event(sessionId, liveId, "transition", 2_000L, 3, "MODERATE->SOS_SIMULATION")
+            .put("participant_id", "P02")
+            .put("trigger_source", "LIVE_SENSOR")
+            .put("is_simulated", false)
+            .put("warning_reason", "EXTREME_COMBINED_DEVIATION")
+            .put("prompt_requested", true)
+            .put("baseline_version_id", "baseline-v2")
+        val legacy = event(sessionId, legacyId, "transition", 3_000L, 1, "NORMAL->MILD")
+            .put("warning_reason", "MILD_RMSSD_OR_TEMPERATURE_DEVIATION")
+            .put("prompt_requested", true)
+        assertTrue(PhoneEventValidator.isValid(manual))
+        assertTrue(PhoneEventValidator.isValid(live))
+        assertTrue(PhoneEventValidator.isValid(legacy))
+
+        val rows = PhoneEventCsvExporter.toCsv(listOf(manual, live, legacy)).trimEnd().lines()
+        val headers = rows.first().split(",")
+        fun row(eventId: String) = rows.drop(1).first { it.contains(eventId) }.split(",")
+        val manualRow = row(manualAlertId)
+        val liveRow = row(liveId)
+        val legacyRow = row(legacyId)
+        assertEquals("STUDY07", manualRow[headers.indexOf("participant_id")])
+        assertEquals("DEMO_MANUAL", manualRow[headers.indexOf("trigger_source")])
+        assertEquals("true", manualRow[headers.indexOf("is_simulated")])
+        assertEquals("P02", liveRow[headers.indexOf("participant_id")])
+        assertEquals("LIVE_SENSOR", liveRow[headers.indexOf("trigger_source")])
+        assertEquals("false", liveRow[headers.indexOf("is_simulated")])
+        assertEquals("baseline-v2", liveRow[headers.indexOf("baseline_version_id")])
+        assertEquals("", legacyRow[headers.indexOf("participant_id")])
+        assertEquals("", legacyRow[headers.indexOf("trigger_source")])
+        assertEquals("", legacyRow[headers.indexOf("is_simulated")])
     }
 
     private fun event(

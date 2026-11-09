@@ -19,7 +19,6 @@ import android.widget.Toast
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-import java.util.TimeZone
 
 class PhoneMainActivity : Activity() {
     private lateinit var store: PhoneMeasurementStore
@@ -214,7 +213,7 @@ class PhoneMainActivity : Activity() {
         runCatching {
             contentResolver.openOutputStream(uri)?.bufferedWriter(Charsets.UTF_8)?.use { writer ->
                 if (requestCode == REQUEST_CREATE_CSV) {
-                    writer.write(csvText(store.load() ?: error("Saved measurements cannot be read")))
+                    writer.write(PhoneMeasurementCsvExporter.toCsv(store.load() ?: error("Saved measurements cannot be read")))
                 } else {
                     val events = PhoneEventStore(this).allEvents() ?: error("Event store cannot be read")
                     writer.write(PhoneEventCsvExporter.toCsv(events))
@@ -227,20 +226,8 @@ class PhoneMainActivity : Activity() {
         }
     }
 
-    private fun csvText(measurements: List<PhoneMeasurement>): String = buildString {
-        appendLine("participant_id,session_id,timestamp,heart_rate_bpm,rmssd_ms")
-        measurements.asReversed().forEach { item ->
-            appendLine("${item.participantId},${item.sessionId},${formatIsoUtc(item.timestamp)},${item.heartRateBpm},${"%.1f".format(Locale.US, item.rmssdMs)}")
-        }
-    }
-
     private fun formatTimestamp(timestamp: Long): String =
         SimpleDateFormat("EEE, d MMM yyyy · HH:mm:ss", Locale.getDefault()).format(Date(timestamp))
-
-    private fun formatIsoUtc(timestamp: Long): String =
-        SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).apply {
-            timeZone = TimeZone.getTimeZone("UTC")
-        }.format(Date(timestamp))
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 

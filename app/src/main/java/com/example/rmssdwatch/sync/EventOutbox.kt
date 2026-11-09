@@ -35,6 +35,13 @@ class EventOutbox(context: Context) {
         write(existing.filterNot { it.getString("event_id") == eventId })
     }
 
+    fun removeSession(participantId: String, sessionId: String): Boolean = synchronized(LOCK) {
+        val existing = read() ?: return@synchronized false
+        write(existing.filterNot {
+            it.optString("participant_id") == participantId && it.optString("session_id") == sessionId
+        })
+    }
+
     private fun read(): List<JSONObject>? = runCatching {
         val array = JSONArray(preferences.getString(KEY_EVENTS, "[]"))
         List(array.length()) { index ->

@@ -10,9 +10,12 @@ enum class EventSaveResult { SAVED, DUPLICATE, FULL, CORRUPT, INVALID }
 /** Durable, ID-based phone storage. Events remain available for CSV/research export. */
 class PhoneEventStore(context: Context) {
     private val preferences = context.getSharedPreferences("phone_events", Context.MODE_PRIVATE)
+    private val deletedSessions = PhoneDeletedSessionStore(context)
 
     fun save(event: JSONObject): EventSaveResult = synchronized(LOCK) {
         if (!PhoneEventValidator.isValid(event)) return@synchronized EventSaveResult.INVALID
+        if (event.optString("session_id") in (deletedSessions.ids(event.optString("participant_id", "LEGACY"))
+                ?: return@synchronized EventSaveResult.CORRUPT)) return@synchronized EventSaveResult.INVALID
         val records = read() ?: return@synchronized EventSaveResult.CORRUPT
         if (records.any { it.event.getString("event_id") == event.getString("event_id") }) {
             return@synchronized EventSaveResult.DUPLICATE
@@ -28,6 +31,12 @@ class PhoneEventStore(context: Context) {
     }
 
     fun allEvents(): List<JSONObject>? = synchronized(LOCK) { read()?.map { it.event } }
+
+    fun removeSession(participantId: String, sessionId: String): Boolean = synchronized(LOCK) {
+        val retained = read() ?: return@synchronized false
+        write(retained.filterNot { PhoneSessionDeletionRules.matches(it.event.optString("participant_id"),
+            it.event.optString("session_id"), participantId, sessionId) })
+    }
 
     fun markForwarded(eventIds: Set<String>): Boolean = synchronized(LOCK) {
         if (eventIds.isEmpty()) return@synchronized true
@@ -45,6 +54,11 @@ class PhoneEventStore(context: Context) {
         List(array.length()) { index ->
             val item = array.getJSONObject(index)
             Record(item.getJSONObject("event"), item.getBoolean("forwarded"))
+        }.filterNot { record ->
+            val participant = record.event.optString("participant_id", "LEGACY")
+            val session = record.event.optString("session_id")
+            PhoneSessionDeletionRules.isDeleted(participant, session,
+                deletedSessions.ids(participant) ?: error("Deletion markers unreadable"))
         }
     }.getOrNull()
 
@@ -76,6 +90,19 @@ internal object PhoneEventValidator {
         require(event.getLong("timestamp") > 0L)
         val level = event.getInt("warning_level")
         require(level in 0..3)
+        if (event.has("trigger_source") && !event.isNull("trigger_source")) {
+            require(event.getString("trigger_source") in setOf("LIVE_SENSOR", "DEMO_MANUAL"))
+        }
+        if (event.has("is_simulated") && !event.isNull("is_simulated")) {
+            require(event.get("is_simulated") is Boolean)
+            if (type == "sos_simulation") require(event.getBoolean("is_simulated"))
+        }
+        if (event.optString("trigger_source") == "DEMO_MANUAL") {
+            require(event.has("is_simulated") && !event.isNull("is_simulated") && event.getBoolean("is_simulated"))
+        }
+        if (event.has("baseline_version_id") && !event.isNull("baseline_version_id")) {
+            require(event.getString("baseline_version_id").isNotBlank())
+        }
         require(event.getInt("valid_ibi_sample_count") >= 0)
         require(!event.isNull("state_transition") && event.getString("state_transition").isNotBlank())
         for (key in NUMERIC_FIELDS) {

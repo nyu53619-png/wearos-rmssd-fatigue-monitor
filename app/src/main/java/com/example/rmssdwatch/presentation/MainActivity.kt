@@ -10,6 +10,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.Arrangement
@@ -47,12 +48,16 @@ import java.util.Locale
 
 data class HealthUiState(
     val participantId: String = "P01",
+    val participantIds: List<String> = emptyList(),
+    val isParticipantConfirmed: Boolean = false,
+    val sessions: List<SessionSummary> = emptyList(),
     val isCalibrating: Boolean = false,
     val calibrationCount: Int = 0,
     val calibrationTarget: Int = 30,
     val sessionResult: SessionSummary? = null,
     val connection: String = "Sensors idle",
     val isRecording: Boolean = false,
+    val isPaused: Boolean = false,
     val heartRate: Int? = null,
     val rmssd: Double? = null,
     val error: String? = null,
@@ -61,6 +66,8 @@ data class HealthUiState(
     val skinTemperatureC: Double? = null,
     val ambientTemperatureC: Double? = null,
     val feedbackPrompt: Boolean = false,
+    val isResearchDemo: Boolean = false,
+    val researchDemoAvailable: Boolean = false,
     val feedbackLevel: Int = 0,
     val feedbackSecondsRemaining: Int = 0,
     val feedbackRmssd: Double? = null,
@@ -69,6 +76,8 @@ data class HealthUiState(
     val feedbackTimestamp: Long? = null,
     val sosFallbackTriggered: Boolean = false,
     val baselineStatus: String = "No resting baseline. Calibrate before automatic warnings.",
+    val hasValidBaseline: Boolean = false,
+    val baselineVersionId: String? = null,
     val validIbiSampleCount: Int = 0,
     val signalStatus: String = "",
     val history: List<Measurement> = emptyList(),
@@ -79,10 +88,16 @@ class MainActivity : ComponentActivity() {
     private var showTrend by mutableStateOf(false)
     private var recordingService: RecordingService? = null
     private var serviceBound = false
-    private val stateObserver: (HealthUiState) -> Unit = { uiState = it }
+    private val stateObserver: (HealthUiState) -> Unit = {
+        if (it.calibrationCount != uiState.calibrationCount || it.isCalibrating != uiState.isCalibrating) {
+            Log.i("RmssdCalibrationDiag", "activityProgress=${it.calibrationCount}/${it.calibrationTarget} calibrating=${it.isCalibrating}")
+        }
+        uiState = it
+    }
     private val serviceConnection = object : android.content.ServiceConnection {
         override fun onServiceConnected(name: android.content.ComponentName, binder: android.os.IBinder) {
             recordingService = (binder as RecordingService.LocalBinder).service.also {
+                it.requireParticipantConfirmation()
                 it.observe(stateObserver)
             }
         }
@@ -118,14 +133,22 @@ class MainActivity : ComponentActivity() {
                     if (recording) launchRecordingAction(RecordingService.ACTION_START)
                     else recordingService?.stopRecording()
                 },
+                onPauseToggle = { recordingService?.togglePause() },
                 onTrendChange = { showTrend = it },
                 onExport = ::exportHistory,
                 onManualSos = { launchRecordingAction(RecordingService.ACTION_MANUAL_SOS) },
                 onClearSos = { recordingService?.dismissSos() },
                 onFeedbackResponse = { recordingService?.respond(it) },
-                onCalibrate = { launchRecordingAction(RecordingService.ACTION_CALIBRATE) },
+                onCalibrate = { if (uiState.hasValidBaseline) launchRecordingAction(RecordingService.ACTION_START)
+                    else launchRecordingAction(RecordingService.ACTION_CALIBRATE) },
+                onRecalibrate = { launchRecordingAction(RecordingService.ACTION_CALIBRATE) },
                 onParticipantChange = { id -> recordingService?.selectParticipant(id) },
+                onParticipantConfirm = { recordingService?.confirmParticipant() },
+                onParticipantAdd = { id -> recordingService?.addParticipant(id) },
+                onParticipantDelete = { id -> recordingService?.retireParticipant(id) },
+                onSessionDelete = { id -> recordingService?.deleteSession(id) },
                 onDone = { recordingService?.clearSessionResult() },
+                onEnterResearchDemo = { level -> recordingService?.startResearchDemo(level) },
             )
         }
     }
@@ -183,6 +206,7 @@ fun WearApp(
     onClearSos: () -> Unit = {},
     onFeedbackResponse: (String) -> Unit = {},
     onCalibrate: () -> Unit = {},
+    onRecalibrate: () -> Unit = {},
 ) {
     RMSSDWatchTheme {
         AppScaffold {
@@ -323,13 +347,20 @@ fun DefaultPreview() {
         state = HealthUiState(connection = "Connected"),
         showTrend = false,
         onRecordingChange = {},
+        onPauseToggle = {},
         onTrendChange = {},
         onExport = {},
         onManualSos = {},
         onClearSos = {},
         onFeedbackResponse = {},
         onCalibrate = {},
+                onRecalibrate = {},
         onParticipantChange = {},
+        onParticipantConfirm = {},
+        onParticipantAdd = {},
+        onParticipantDelete = {},
+        onSessionDelete = {},
         onDone = {},
+        onEnterResearchDemo = {},
     )
 }
